@@ -4,14 +4,16 @@ enum class TimeSource { GNSS, SYSTEM }
 
 /** ASPRS Edition 2 (v2) checkpoint land-cover classes grouped into NVA and VVA. */
 enum class LandCover(val code: String, val label: String, val category: String) {
-    NVA_OPEN("NVA_OPEN", "Open / Hard", "NVA"),
-    VVA_GRASS("VVA_GRASS", "Tall Grass", "VVA"),
-    VVA_BRUSH("VVA_BRUSH", "Brush", "VVA"),
-    VVA_FOREST("VVA_FOREST", "Forested", "VVA");
+    NVA_OPEN("NVA_OPEN", "Open/ Flat", "NVA"),
+    VVA_VEG("VVA_VEG", "Vegetation", "VVA");
 
     companion object {
-        fun fromCode(code: String?): LandCover? =
-            if (code.isNullOrBlank()) null else entries.firstOrNull { it.code == code }
+        fun fromCode(code: String?): LandCover? = when (code) {
+            null, "" -> null
+            "NVA_OPEN" -> NVA_OPEN
+            "VVA_VEG", "VVA_GRASS", "VVA_BRUSH", "VVA_FOREST" -> VVA_VEG
+            else -> null
+        }
     }
 }
 
@@ -50,6 +52,10 @@ data class PointRecord(
     val endUtcMs: Long? = null,
     /** ASPRS 2.2 land-cover classification (NVA/VVA). Null for older points. */
     val landCover: LandCover? = null,
+    /** GNSS altitude in meters (WGS84 ellipsoid height from Android Location). Null if unavailable. */
+    val altM: Double? = null,
+    /** Unique sequential ID per (MOB, project) across sessions and days. */
+    val objectId: Int = pointNo,
 )
 
 data class SessionData(val session: SessionInfo, val points: List<PointRecord>)

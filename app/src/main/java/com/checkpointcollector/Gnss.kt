@@ -54,6 +54,7 @@ class GnssTracker(ctx: Context) : LocationListener {
             lat = l.latitude,
             lon = l.longitude,
             hAccM = if (l.hasAccuracy()) l.accuracy else null,
+            altM = if (l.hasAltitude()) l.altitude else null,
         )
     }
 

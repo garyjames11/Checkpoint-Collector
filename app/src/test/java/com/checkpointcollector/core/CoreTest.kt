@@ -34,9 +34,11 @@ private fun point(
     avg: Int? = null,
     endUtc: String? = null,
     landCover: LandCover? = null,
+    altM: Double? = 104.90259,
+    objectId: Int = no,
 ) = PointRecord(
     no.toLong(), 1, no, desc, ms(utc), source, lat, lon, acc, photos, avg,
-    endUtc?.let { ms(it) }, landCover,
+    endUtc?.let { ms(it) }, landCover, altM, objectId,
 )
 
 class NamingTest {
@@ -85,15 +87,17 @@ class NamingTest {
 }
 
 class CsvTest {
-    @Test fun escape_quotes_commas_newlines_and_neutralizes_formulas() {
-        assertEquals("plain", Csv.escape("plain"))
-        assertEquals("\"a,b\"", Csv.escape("a,b"))
-        assertEquals("\"say \"\"hi\"\"\"", Csv.escape("say \"hi\""))
-        assertEquals("\"line1\nline2\"", Csv.escape("line1\nline2"))
-        assertEquals("'-15cm from curb", Csv.escape("-15cm from curb"))
-        assertEquals("'+2m offset", Csv.escape("+2m offset"))
-        assertEquals("'=SUM(A1:A2)", Csv.escape("=SUM(A1:A2)"))
-        assertEquals("\"'@note, check\"", Csv.escape("@note, check"))
+    @Test fun quote_and_quoteText_escape_quotes_and_neutralize_formulas() {
+        assertEquals("\"plain\"", Csv.quote("plain"))
+        assertEquals("\"-12.3456\"", Csv.quote("-12.3456"))
+        assertEquals("\"plain\"", Csv.quoteText("plain"))
+        assertEquals("\"a,b\"", Csv.quoteText("a,b"))
+        assertEquals("\"say \"\"hi\"\"\"", Csv.quoteText("say \"hi\""))
+        assertEquals("\"line1\nline2\"", Csv.quoteText("line1\nline2"))
+        assertEquals("\"'-15cm from curb\"", Csv.quoteText("-15cm from curb"))
+        assertEquals("\"'+2m offset\"", Csv.quoteText("+2m offset"))
+        assertEquals("\"'=SUM(A1:A2)\"", Csv.quoteText("=SUM(A1:A2)"))
+        assertEquals("\"'@note, check\"", Csv.quoteText("@note, check"))
     }
 
     @Test fun utcIso_has_milliseconds_and_z() {
@@ -106,7 +110,23 @@ class CsvTest {
         assertEquals("2026-11-11-22-16-59", Csv.utcDash(ms("2026-11-11T22:16:59.412Z")))
     }
 
-    @Test fun row_has_mob_project_session_end_utc_and_asprs_fields() {
+    @Test fun header_first_12_columns_match_old_report_template_exactly() {
+        val expectedFirst12 =
+            "\"ObjectId\",\"Lat\",\"Lon\",\"Alt\",\"name\",\"description\",\"changed\"," +
+                "\"pictureFolder\",\"pictureName\",\"picturePath\",\"created\",\"altitude\""
+        assertTrue(Csv.HEADER, Csv.HEADER.startsWith("$expectedFirst12,"))
+        val cols = Csv.HEADER.split(",")
+        assertEquals(22, cols.size)
+        assertEquals(
+            listOf(
+                "\"mob\"", "\"project\"", "\"session\"", "\"utc_time\"", "\"end_utc\"",
+                "\"time_source\"", "\"hacc_m\"", "\"averaging_time\"", "\"land_cover\"", "\"asprs_class\"",
+            ),
+            cols.subList(12, cols.size),
+        )
+    }
+
+    @Test fun row_matches_old_report_quoting_with_altitude_objectId_photos_and_extra_fields() {
         val row = Csv.row(
             session(1),
             point(
@@ -115,28 +135,29 @@ class CsvTest {
                 avg = 30,
                 endUtc = "2026-11-11T22:17:29.412Z",
                 landCover = LandCover.NVA_OPEN,
+                altM = 104.90259,
+                objectId = 42,
             ),
         )
         assertEquals(
-            "20260412,P-1187,S01,7,Gravel pad,2026-11-11T22:16:59.412Z,2026-11-11-22-16-59,2026-11-11T22:17:29.412Z,GNSS,49.2827300,-123.1207000,2.8,30,NVA_OPEN,NVA,a.jpg;b.jpg",
+            "42,49.2827300,-123.1207000,104.9026,\"7\",\"Gravel pad\",\"\",\"photos\",\"a.jpg;b.jpg\",\"photos/a.jpg;photos/b.jpg\",\"2026-11-11-22-16-59\",\"104.9026\",\"20260412\",\"P-1187\",\"S01\",\"2026-11-11T22:16:59.412Z\",\"2026-11-11T22:17:29.412Z\",\"GNSS\",\"2.8\",\"30\",\"NVA_OPEN\",\"NVA\"",
             row,
         )
     }
 
-    @Test fun header_uses_mob_and_has_dash_time_end_utc_and_asprs_columns() {
-        val cols = Csv.HEADER.split(",")
-        assertEquals("mob", cols[0])
-        assertFalse(cols.contains("mom"))
-        assertEquals(listOf("utc_time", "utc_time_dash", "end_utc"), cols.subList(5, 8))
-        assertEquals(listOf("averaging_time", "land_cover", "asprs_class", "photos"), cols.takeLast(4))
+    @Test fun negative_altitude_is_not_formula_neutralized() {
+        val row = Csv.row(session(1), point(1, altM = -12.3456))
+        val cols = row.split(",")
+        assertEquals("-12.3456", cols[3])
+        assertEquals("\"-12.3456\"", cols[11])
     }
 
     @Test fun averaging_time_is_the_countdown_seconds_or_blank_for_old_points() {
         val withAvg = Csv.row(session(1), point(1, avg = 90)).split(",")
         val without = Csv.row(session(1), point(1, avg = null)).split(",")
-        val idx = Csv.HEADER.split(",").indexOf("averaging_time")
-        assertEquals("90", withAvg[idx])
-        assertEquals("", without[idx])
+        val idx = Csv.HEADER.split(",").indexOf("\"averaging_time\"")
+        assertEquals("\"90\"", withAvg[idx])
+        assertEquals("\"\"", without[idx])
         assertEquals(Csv.HEADER.split(",").size, withAvg.size)
     }
 
@@ -144,36 +165,60 @@ class CsvTest {
         val old = Locale.getDefault()
         try {
             Locale.setDefault(Locale.GERMANY)
-            val row = Csv.row(session(1), point(1))
-            assertTrue(row, row.contains("49.2827300,-123.1207000,2.8"))
+            val row = Csv.row(session(1), point(1, altM = 104.9026))
+            assertTrue(row, row.contains("49.2827300,-123.1207000,104.9026"))
+            assertTrue(row, row.contains("\"104.9026\""))
+            assertTrue(row, row.contains("\"2.8\""))
         } finally {
             Locale.setDefault(old)
         }
     }
 
-    @Test fun row_without_position_leaves_fields_empty() {
-        val row = Csv.row(session(1), point(3, source = TimeSource.SYSTEM, lat = null, lon = null, acc = null))
-        assertEquals("20260412,P-1187,S01,3,Gravel pad,2026-11-11T22:16:59.412Z,2026-11-11-22-16-59,,SYSTEM,,,,,,,", row)
+    @Test fun row_without_position_or_photos_leaves_fields_empty() {
+        val row = Csv.row(
+            session(1),
+            point(3, source = TimeSource.SYSTEM, lat = null, lon = null, acc = null, altM = null, objectId = 15),
+        )
+        assertEquals(
+            "15,,,,\"3\",\"Gravel pad\",\"\",\"\",\"\",\"\",\"2026-11-11-22-16-59\",\"\",\"20260412\",\"P-1187\",\"S01\",\"2026-11-11T22:16:59.412Z\",\"\",\"SYSTEM\",\"\",\"\",\"\",\"\"",
+            row,
+        )
     }
 
     @Test fun description_with_comma_is_quoted_in_row() {
         val row = Csv.row(session(1), point(2, desc = "Pad, NE corner"))
-        assertTrue(row, row.startsWith("20260412,P-1187,S01,2,\"Pad, NE corner\","))
+        assertTrue(row, row.startsWith("2,49.2827300,-123.1207000,104.9026,\"2\",\"Pad, NE corner\","))
     }
 
     @Test fun build_has_header_sorted_points_and_crlf() {
         val csv = Csv.build(session(1), listOf(point(3), point(1), point(2)))
         val lines = csv.split("\r\n")
         assertEquals(Csv.HEADER, lines[0])
-        assertEquals(listOf("1", "2", "3"), lines.subList(1, 4).map { it.split(",")[3] })
+        assertEquals(listOf("\"1\"", "\"2\"", "\"3\""), lines.subList(1, 4).map { it.split(",")[4] })
         assertEquals("", lines[4]) // trailing CRLF
         assertEquals(5, lines.size)
+    }
+
+    @Test fun landCover_has_two_classes_and_maps_legacy_vva_codes() {
+        assertEquals(listOf(LandCover.NVA_OPEN, LandCover.VVA_VEG), LandCover.entries)
+        assertEquals("Open/ Flat", LandCover.NVA_OPEN.label)
+        assertEquals("NVA", LandCover.NVA_OPEN.category)
+        assertEquals("Vegetation", LandCover.VVA_VEG.label)
+        assertEquals("VVA", LandCover.VVA_VEG.category)
+        assertEquals(LandCover.NVA_OPEN, LandCover.fromCode("NVA_OPEN"))
+        assertEquals(LandCover.VVA_VEG, LandCover.fromCode("VVA_VEG"))
+        assertEquals(LandCover.VVA_VEG, LandCover.fromCode("VVA_GRASS"))
+        assertEquals(LandCover.VVA_VEG, LandCover.fromCode("VVA_BRUSH"))
+        assertEquals(LandCover.VVA_VEG, LandCover.fromCode("VVA_FOREST"))
+        assertNull(LandCover.fromCode(null))
+        assertNull(LandCover.fromCode(""))
+        assertNull(LandCover.fromCode("UNKNOWN"))
     }
 }
 
 class TimeStampingTest {
     private val fixElapsed = 1_000_000_000_000L
-    private val fix = GnssFix(ms("2026-11-11T22:41:07.300Z"), fixElapsed, 49.28273, -123.1207, 2.8f)
+    private val fix = GnssFix(ms("2026-11-11T22:41:07.300Z"), fixElapsed, 49.28273, -123.1207, 2.8f, 104.9)
 
     @Test fun fresh_fix_time_is_carried_forward_by_elapsed_time() {
         val s = TimeStamping.capture(fix, fixElapsed + 250_000_000L, systemUtcMs = 0L)
@@ -182,6 +227,7 @@ class TimeStampingTest {
         assertEquals(49.28273, s.lat)
         assertEquals(-123.1207, s.lon)
         assertEquals(2.8f, s.hAccM)
+        assertEquals(104.9, s.altM)
     }
 
     @Test fun wrong_phone_clock_is_ignored_when_gnss_is_fresh() {
@@ -199,6 +245,7 @@ class TimeStampingTest {
         assertNull(s.lat)
         assertNull(s.lon)
         assertNull(s.hAccM)
+        assertNull(s.altM)
     }
 
     @Test fun no_fix_uses_system_clock() {

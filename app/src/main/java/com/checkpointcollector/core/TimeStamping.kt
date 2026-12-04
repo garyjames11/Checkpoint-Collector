@@ -9,6 +9,7 @@ data class GnssFix(
     val lat: Double,
     val lon: Double,
     val hAccM: Float?,
+    val altM: Double? = null,
 )
 
 data class Stamp(
@@ -17,6 +18,7 @@ data class Stamp(
     val lat: Double?,
     val lon: Double?,
     val hAccM: Float?,
+    val altM: Double? = null,
 )
 
 object TimeStamping {
@@ -39,9 +41,9 @@ object TimeStamping {
         if (fix != null) {
             val ageMs = (nowElapsedRealtimeNanos - fix.elapsedRealtimeNanos) / 1_000_000L
             if (ageMs in 0..maxAgeMs) {
-                return Stamp(fix.utcMs + ageMs, TimeSource.GNSS, fix.lat, fix.lon, fix.hAccM)
+                return Stamp(fix.utcMs + ageMs, TimeSource.GNSS, fix.lat, fix.lon, fix.hAccM, fix.altM)
             }
         }
-        return Stamp(systemUtcMs, TimeSource.SYSTEM, null, null, null)
+        return Stamp(systemUtcMs, TimeSource.SYSTEM, null, null, null, null)
     }
 }

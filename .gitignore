@@ -1,0 +1,20 @@
+# Build outputs & Gradle
+*.apk
+*.aab
+*.ap_
+*.dex
+.gradle/
+.kotlin/
+build/
+app/build/
+
+# Local SDK paths & signing keys (never commit)
+local.properties
+*.jks
+*.keystore
+
+# Android Studio / OS
+.idea/
+*.iml
+.DS_Store
+Thumbs.db

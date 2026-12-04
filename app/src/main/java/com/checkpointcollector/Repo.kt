@@ -18,7 +18,7 @@ import java.io.File
  * SQLite storage. Every write is a committed transaction, so a point is on disk the moment
  * Collect is tapped and survives the app crashing or being killed.
  */
-class Repo(private val ctx: Context) : SQLiteOpenHelper(ctx, "checkpoints.db", null, 4) {
+class Repo(private val ctx: Context) : SQLiteOpenHelper(ctx, "checkpoints.db", null, 5) {
 
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL(
@@ -33,9 +33,15 @@ class Repo(private val ctx: Context) : SQLiteOpenHelper(ctx, "checkpoints.db", n
                 "point_no INTEGER NOT NULL, description TEXT NOT NULL, utc_ms INTEGER NOT NULL, " +
                 "time_source TEXT NOT NULL, lat REAL, lon REAL, hacc REAL, " +
                 "photos TEXT NOT NULL DEFAULT '', averaging_sec INTEGER, " +
-                "end_utc_ms INTEGER, land_cover TEXT)"
+                "end_utc_ms INTEGER, land_cover TEXT, alt REAL, object_id INTEGER)"
         )
         db.execSQL("CREATE INDEX points_session ON points(session_id, point_no)")
+        db.execSQL(
+            "CREATE TABLE project_counters(" +
+                "mob_key TEXT NOT NULL, project_key TEXT NOT NULL, " +
+                "last_object_id INTEGER NOT NULL DEFAULT 0, " +
+                "PRIMARY KEY (mob_key, project_key))"
+        )
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
@@ -49,6 +55,46 @@ class Repo(private val ctx: Context) : SQLiteOpenHelper(ctx, "checkpoints.db", n
             db.execSQL("ALTER TABLE points ADD COLUMN end_utc_ms INTEGER")
             db.execSQL("ALTER TABLE points ADD COLUMN land_cover TEXT")
         }
+        // v4 -> v5: store GNSS altitude and unique sequential object_id per (MOB, project).
+        if (oldVersion < 5) {
+            db.execSQL("ALTER TABLE points ADD COLUMN alt REAL")
+            db.execSQL("ALTER TABLE points ADD COLUMN object_id INTEGER")
+            db.execSQL(
+                "CREATE TABLE project_counters(" +
+                    "mob_key TEXT NOT NULL, project_key TEXT NOT NULL, " +
+                    "last_object_id INTEGER NOT NULL DEFAULT 0, " +
+                    "PRIMARY KEY (mob_key, project_key))"
+            )
+            backfillObjectIds(db)
+        }
+    }
+
+    private fun backfillObjectIds(db: SQLiteDatabase) {
+        val counters = LinkedHashMap<Pair<String, String>, Int>()
+        val updates = ArrayList<Pair<Long, Int>>()
+        db.rawQuery(
+            "SELECT p.id, s.mob, s.project " +
+                "FROM points p JOIN sessions s ON p.session_id = s.id " +
+                "ORDER BY s.created_utc_ms ASC, s.session_no ASC, s.id ASC, p.point_no ASC, p.id ASC",
+            null,
+        ).use { c ->
+            while (c.moveToNext()) {
+                val pointId = c.getLong(0)
+                val key = Naming.clean(c.getString(1)) to Naming.clean(c.getString(2))
+                val nextId = (counters[key] ?: 0) + 1
+                counters[key] = nextId
+                updates += pointId to nextId
+            }
+        }
+        for ((pointId, objectId) in updates) {
+            db.execSQL("UPDATE points SET object_id=? WHERE id=?", arrayOf(objectId, pointId))
+        }
+        for ((key, lastId) in counters) {
+            db.execSQL(
+                "INSERT OR REPLACE INTO project_counters(mob_key, project_key, last_object_id) VALUES(?, ?, ?)",
+                arrayOf(key.first, key.second, lastId),
+            )
+        }
     }
 
     val photoDir: File get() = File(ctx.filesDir, "photos").also { it.mkdirs() }
@@ -59,22 +105,27 @@ class Repo(private val ctx: Context) : SQLiteOpenHelper(ctx, "checkpoints.db", n
         lastExportedUtcMs = if (isNull(6)) null else getLong(6),
     )
 
-    private fun Cursor.point() = PointRecord(
-        id = getLong(0), sessionId = getLong(1), pointNo = getInt(2), description = getString(3),
-        utcMs = getLong(4), timeSource = TimeSource.valueOf(getString(5)),
-        lat = if (isNull(6)) null else getDouble(6),
-        lon = if (isNull(7)) null else getDouble(7),
-        hAccM = if (isNull(8)) null else getFloat(8),
-        photoFiles = getString(9).split("|").filter { it.isNotEmpty() },
-        averagingSec = if (isNull(10)) null else getInt(10),
-        endUtcMs = if (isNull(11)) null else getLong(11),
-        landCover = if (isNull(12)) null else LandCover.fromCode(getString(12)),
-    )
+    private fun Cursor.point(): PointRecord {
+        val pointNo = getInt(2)
+        return PointRecord(
+            id = getLong(0), sessionId = getLong(1), pointNo = pointNo, description = getString(3),
+            utcMs = getLong(4), timeSource = TimeSource.valueOf(getString(5)),
+            lat = if (isNull(6)) null else getDouble(6),
+            lon = if (isNull(7)) null else getDouble(7),
+            hAccM = if (isNull(8)) null else getFloat(8),
+            photoFiles = getString(9).split("|").filter { it.isNotEmpty() },
+            averagingSec = if (isNull(10)) null else getInt(10),
+            endUtcMs = if (isNull(11)) null else getLong(11),
+            landCover = if (isNull(12)) null else LandCover.fromCode(getString(12)),
+            altM = if (isNull(13)) null else getDouble(13),
+            objectId = if (isNull(14)) pointNo else getInt(14),
+        )
+    }
 
     private val sessionCols =
         "id, mob, project, session_no, created_utc_ms, last_point_no, last_exported_utc_ms"
     private val pointCols =
-        "id, session_id, point_no, description, utc_ms, time_source, lat, lon, hacc, photos, averaging_sec, end_utc_ms, land_cover"
+        "id, session_id, point_no, description, utc_ms, time_source, lat, lon, hacc, photos, averaging_sec, end_utc_ms, land_cover, alt, object_id"
 
     fun sessions(): List<SessionInfo> = readableDatabase.rawQuery(
         "SELECT $sessionCols FROM sessions ORDER BY created_utc_ms DESC, id DESC", null,
@@ -191,7 +242,7 @@ class Repo(private val ctx: Context) : SQLiteOpenHelper(ctx, "checkpoints.db", n
     /** Next point number to be issued in this session (1 for a new session). */
     fun nextPointNo(sessionId: Long): Int = (session(sessionId)?.lastPointNo ?: 0) + 1
 
-    /** Saves a point and advances the counter in one transaction. Numbers are never reused. */
+    /** Saves a point and advances session + per-(MOB, project) counters in one transaction. Numbers are never reused. */
     fun addPoint(
         sessionId: Long,
         description: String,
@@ -203,13 +254,20 @@ class Repo(private val ctx: Context) : SQLiteOpenHelper(ctx, "checkpoints.db", n
         val db = writableDatabase
         db.beginTransaction()
         try {
-            val last = db.rawQuery(
-                "SELECT last_point_no FROM sessions WHERE id=?", arrayOf(sessionId.toString()),
+            val (mob, project, last) = db.rawQuery(
+                "SELECT mob, project, last_point_no FROM sessions WHERE id=?", arrayOf(sessionId.toString()),
             ).use { c ->
                 check(c.moveToFirst()) { "Session $sessionId not found" }
-                c.getInt(0)
+                Triple(c.getString(0), c.getString(1), c.getInt(2))
             }
             val no = last + 1
+            val mobKey = Naming.clean(mob)
+            val projectKey = Naming.clean(project)
+            val lastObjId = db.rawQuery(
+                "SELECT last_object_id FROM project_counters WHERE mob_key=? AND project_key=?",
+                arrayOf(mobKey, projectKey),
+            ).use { c -> if (c.moveToFirst()) c.getInt(0) else 0 }
+            val objectId = lastObjId + 1
             val id = db.insertOrThrow("points", null, ContentValues().apply {
                 put("session_id", sessionId); put("point_no", no); put("description", description)
                 put("utc_ms", stamp.utcMs); put("time_source", stamp.source.name)
@@ -220,12 +278,19 @@ class Repo(private val ctx: Context) : SQLiteOpenHelper(ctx, "checkpoints.db", n
                 put("averaging_sec", averagingSec)
                 putNull("end_utc_ms")
                 if (landCover != null) put("land_cover", landCover.code) else putNull("land_cover")
+                if (stamp.altM != null) put("alt", stamp.altM) else putNull("alt")
+                put("object_id", objectId)
             })
             db.execSQL("UPDATE sessions SET last_point_no=? WHERE id=?", arrayOf(no, sessionId))
+            db.execSQL(
+                "INSERT OR REPLACE INTO project_counters(mob_key, project_key, last_object_id) VALUES(?, ?, ?)",
+                arrayOf(mobKey, projectKey, objectId),
+            )
             db.setTransactionSuccessful()
             return PointRecord(
                 id, sessionId, no, description, stamp.utcMs, stamp.source,
                 stamp.lat, stamp.lon, stamp.hAccM, photos, averagingSec, null, landCover,
+                stamp.altM, objectId,
             )
         } finally {
             db.endTransaction()

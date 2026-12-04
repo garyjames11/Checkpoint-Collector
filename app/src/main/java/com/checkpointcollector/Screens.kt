@@ -11,6 +11,8 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -90,7 +92,6 @@ private val TIMER_PRESETS = listOf(5, 15, 30, 60, 90)
 private val DESC_PRESETS = listOf(
     "Paintline",
     "Road",
-    "Asphalt",
     "Gravel",
     "Short grass",
     "Brush",
@@ -296,6 +297,7 @@ fun HomeScreen(
 
 // ───────────────────────────── Collect ─────────────────────────────
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun CollectScreen(env: AppEnv, sessionId: Long, onHome: () -> Unit, onList: () -> Unit) {
     val ctx = LocalContext.current
@@ -473,7 +475,8 @@ fun CollectScreen(env: AppEnv, sessionId: Long, onHome: () -> Unit, onList: () -
                         color = Palette.HeaderInk,
                     )
                     val pos = if (preview.lat != null && preview.lon != null) {
-                        String.format(Locale.ROOT, "%.6f, %.6f", preview.lat, preview.lon)
+                        String.format(Locale.ROOT, "%.6f, %.6f", preview.lat, preview.lon) +
+                            (preview.altM?.let { String.format(Locale.ROOT, " · %.1f m", it) } ?: "")
                     } else {
                         "Waiting for GNSS fix…"
                     }
@@ -485,24 +488,25 @@ fun CollectScreen(env: AppEnv, sessionId: Long, onHome: () -> Unit, onList: () -
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 SmallLabel("ASPRS 2.2 surface class")
                 Row(
-                    Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     LandCover.entries.forEach { lc ->
                         SelectablePill(
-                            text = "${lc.label} · ${lc.category}",
+                            text = "${lc.label} - ${lc.category}",
                             selected = lc == landCover,
                             onClick = {
                                 landCoverCode = lc.code
                                 env.lastLandCover = lc
                                 env.saveDraft(sessionId, desc, photos, lc)
                             },
+                            modifier = Modifier.weight(1f),
                         )
                     }
                 }
             }
 
-            // Description + quick presets (including Paintline & Road)
+            // Description + quick presets (wraps cleanly so pills never spill off-screen)
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedTextField(
                     value = desc,
@@ -512,9 +516,10 @@ fun CollectScreen(env: AppEnv, sessionId: Long, onHome: () -> Unit, onList: () -
                     maxLines = 3,
                     modifier = Modifier.fillMaxWidth(),
                 )
-                Row(
-                    Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     descChips.forEach { preset ->
                         val active = desc.trim().equals(preset, ignoreCase = true)
@@ -889,14 +894,15 @@ fun EditScreen(env: AppEnv, pointId: Long, onBack: () -> Unit) {
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 SmallLabel("ASPRS 2.2 surface class")
                 Row(
-                    Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     LandCover.entries.forEach { lc ->
                         SelectablePill(
-                            text = "${lc.label} · ${lc.category}",
+                            text = "${lc.label} - ${lc.category}",
                             selected = lc == landCover,
                             onClick = { landCoverCode = lc.code },
+                            modifier = Modifier.weight(1f),
                         )
                     }
                 }
@@ -938,6 +944,7 @@ fun EditScreen(env: AppEnv, pointId: Long, onBack: () -> Unit) {
                     Text(
                         if (point.lat != null && point.lon != null)
                             String.format(Locale.ROOT, "%.6f, %.6f", point.lat, point.lon) +
+                                (point.altM?.let { String.format(Locale.ROOT, " · %.1f m", it) } ?: "") +
                                 (point.hAccM?.let { String.format(Locale.ROOT, "  ±%.1f m", it) } ?: "")
                         else "No position",
                         fontFamily = Mono,
@@ -1036,6 +1043,12 @@ fun ExportSelectScreen(env: AppEnv, preselect: Set<Long>, onBack: () -> Unit, on
     var photosOn by rememberSaveable { mutableStateOf(true) }
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
+    var confirmDelete by rememberSaveable { mutableStateOf(false) }
+
+    if (sessions.isEmpty()) {
+        LaunchedEffect(Unit) { onBack() }
+        return
+    }
 
     val data = remember(selected, env.version) { env.repo.sessionData(selected) }
     val pointCount = data.sumOf { it.points.size }
@@ -1133,7 +1146,49 @@ fun ExportSelectScreen(env: AppEnv, preselect: Set<Long>, onBack: () -> Unit, on
                     }
                 },
             )
+            DangerButton(
+                text = if (data.size == 1) "Delete selected session" else "Delete selected sessions",
+                enabled = !busy && data.isNotEmpty(),
+                onClick = { confirmDelete = true },
+            )
         }
+    }
+
+    if (confirmDelete && data.isNotEmpty()) {
+        val sessionCount = data.size
+        val unexportedCount = data.count { it.session.lastExportedUtcMs == null && it.points.isNotEmpty() }
+        val unexportedWarning = when {
+            unexportedCount == 1 -> "Warning: 1 selected session has NOT been exported yet.\n\n"
+            unexportedCount > 1 -> "Warning: $unexportedCount selected sessions have NOT been exported yet.\n\n"
+            else -> ""
+        }
+        val sessionLabel = if (sessionCount == 1) "1 session" else "$sessionCount sessions"
+        val pointLabel = if (pointCount == 1) "1 point" else "$pointCount points"
+        val photoLabel = if (photoCount == 1) "1 photo" else "$photoCount photos"
+        AlertDialog(
+            onDismissRequest = { confirmDelete = false },
+            title = { Text(if (sessionCount == 1) "Delete selected session?" else "Delete $sessionCount sessions?") },
+            text = {
+                Text(
+                    unexportedWarning +
+                        "This removes $sessionLabel ($pointLabel, $photoLabel) from this phone. Export first if you need them."
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmDelete = false
+                    val toDelete = data.map { it.session.id }
+                    for (id in toDelete) {
+                        if (env.openSession == id) env.openSession = 0L
+                        env.repo.deleteSession(id)
+                    }
+                    selected = emptySet()
+                    error = null
+                    env.bump()
+                }) { Text("Delete", color = Palette.Danger) }
+            },
+            dismissButton = { TextButton(onClick = { confirmDelete = false }) { Text("Cancel") } },
+        )
     }
 }
 
